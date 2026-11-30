@@ -49,6 +49,8 @@ const marginMap = {
   // In prova (solo ombra) dal 20/11/2026 — size indicative, da calibrare su un ticket reale
   'CMCMARKETS:XRPUSD':           { margin: 1100.00,  order: 2200.00   },
   'CMCMARKETS:PLATINUM':         { margin: 500.00,   order: 10000.00  },
+  // GER40 in prova dal 30/11/2026: 1 €/punto, margine 5% (indicativi)
+  'FOREXCOM:GER40':              { margin: 1275.00,  order: 25500.00  },
   NVDA:                          { margin: 607.92,   order: 3039.60   },
 };
 
@@ -112,6 +114,7 @@ const atrMap = {
   USOIL: 0.008, 'EASYMARKETS:OILUSD': 0.008,
   'NASDAQ:TSLA': 0.015, TSLA: 0.015,
   'CMCMARKETS:XRPUSD': 0.022, 'CMCMARKETS:PLATINUM': 0.006,
+  'FOREXCOM:GER40': 0.005,
   DEFAULT: 0.018
 };
 
@@ -129,6 +132,7 @@ const minSlMap = {
   'NASDAQ:TSLA': 0.020, TSLA: 0.020,
   'NASDAQ:NVDA': 0.020, NVDA: 0.020,
   'CMCMARKETS:XRPUSD': 0.025, 'CMCMARKETS:PLATINUM': 0.010,
+  'FOREXCOM:GER40': 0.005,
   DEFAULT: 0.010
 };
 
@@ -144,6 +148,7 @@ const roundMap = {
   'NASDAQ:TSLA': 0.5, TSLA: 0.5,
   'NASDAQ:NVDA': 0.5, NVDA: 0.5,
   'CMCMARKETS:XRPUSD': 0.0001, 'CMCMARKETS:PLATINUM': 0.1,
+  'FOREXCOM:GER40': 1,
   DEFAULT: 0.01
 };
 
@@ -316,7 +321,8 @@ function buildRsi2EntryMessage(asset, direction, entry, lv, isTest) {
 // come ombra (shadow_type 'test'), con un messaggio 🧪, senza trade reale.
 // NAS100 dal 20/11/2026 (perdeva sui dati reali), XRP e PLATINUM nuovi.
 const SHADOW_ONLY_ASSETS = new Set([
-  'FOREXCOM:NAS100', 'CMCMARKETS:XRPUSD', 'CMCMARKETS:PLATINUM'
+  'FOREXCOM:NAS100', 'CMCMARKETS:XRPUSD', 'CMCMARKETS:PLATINUM',
+  'FOREXCOM:GER40'  // dal 30/11/2026, alert 1h, SL 0,5% (simulazione regole bot)
 ]);
 
 // Proxy ETF per asset non coperti dalle API gratuite (futures/indici)
@@ -557,6 +563,7 @@ function getAssetSuffix(asset) {
     'PEPPERSTONE:US500', 'US500', 'CMCMARKETS:PLATINUM'
   ];
   if (fiat.includes(asset)) return 'USD';
+  if (asset === 'FOREXCOM:GER40') return 'EUR';
   if (asset === 'NASDAQ:TSLA' || asset === 'TSLA') return 'USD';
   if (asset === 'NASDAQ:NVDA' || asset === 'NVDA') return 'USD';
   return 'USDT';
@@ -641,7 +648,10 @@ const YAHOO_MAP = {
   USOIL: 'CL=F', 'EASYMARKETS:OILUSD': 'CL=F',
   'NASDAQ:TSLA': 'TSLA', TSLA: 'TSLA',
   'NASDAQ:NVDA': 'NVDA', NVDA: 'NVDA',
-  'CMCMARKETS:PLATINUM': 'PL=F'
+  'CMCMARKETS:PLATINUM': 'PL=F',
+  // Indice DAX cash (Xetra 9:00-17:30): Yahoo non ha il future. Fuori orario
+  // il prezzo resta fermo, SL/TP si controllano alla riapertura.
+  'FOREXCOM:GER40': '^GDAXI'
 };
 function getYahooSymbol(asset) {
   if (YAHOO_MAP[asset]) return YAHOO_MAP[asset];
