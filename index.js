@@ -1663,6 +1663,9 @@ async function pollTelegram() {
       } else if (text === '/prova') {
         reply = buildTestMessage(await dbGetStats());
 
+      } else if (text === '/riordina_stv') {
+        reply = (await cleanupStvOpen(true)) || 'Nessuna posizione STV da riordinare.';
+
       } else if (text === '/stats') {
         const trades = await dbGetStats();
         reply = await buildStatsMessage(trades);
@@ -1923,6 +1926,70 @@ async function handleSignal(body, rawText, ctx = {}) {
 
 }
 
+// === Riordino una tantum delle posizioni STV aperte (03/12/2026) ===
+// Prima del filtro trend e del tetto la prova aveva 45 posizioni STV aperte.
+// Applica le regole nuove a quelle già aperte: contro trend (EMA50 < EMA200
+// adesso) → ombra 'trend'; delle restanti tiene le 10 con più stelle, le
+// altre → ombra 'cap'. Parte da sola all'avvio solo se le posizioni STV in
+// prova sono più del tetto; si può lanciare a mano con /riordina_stv.
+async function dbSetShadowType(dbId, shadowType) {
+  if (!dbId) return false;
+  try {
+    const res = await fetch(SUPABASE_URL + '/rest/v1/trades?id=eq.' + dbId, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        'apikey': SUPABASE_KEY,
+        'Authorization': 'Bearer ' + SUPABASE_KEY
+      },
+      body: JSON.stringify({ shadow_type: shadowType })
+    });
+    return res.ok !== false;
+  } catch (e) {
+    console.error('Errore Supabase shadow_type:', e.message);
+    return false;
+  }
+}
+let stvCleanupRunning = false;
+async function cleanupStvOpen(force) {
+  if (stvCleanupRunning) return 'Riordino già in corso.';
+  const open = shadowPositions.filter(p => p.strategy === 'STV' && p.shadowType === 'test');
+  const realStv = positions.filter(p => p.strategy === 'STV').length;
+  const slots = Math.max(0, STV_MAX_OPEN - realStv);
+  if (!force && open.length <= slots) return null;
+  stvCleanupRunning = true;
+  try {
+    const toTrend = [], keep = [];
+    for (const p of open) {
+      const tv = STV_TREND_FILTER ? await stvTrend(p.asset) : null;
+      if (tv === -1) toTrend.push(p); else keep.push(p);
+      await new Promise(r => setTimeout(r, 300));
+    }
+    keep.sort((a, b) => {
+      const sa = stvScore(a.asset), sb = stvScore(b.asset);
+      return (sb.stars - sa.stars) || (sb.minPf - sa.minPf);
+    });
+    const kept = keep.slice(0, slots), toCap = keep.slice(slots);
+    for (const [list, typ] of [[toTrend, 'trend'], [toCap, 'cap']]) {
+      for (const p of list) {
+        p.shadowType = typ;
+        await dbSetShadowType(p.dbId, typ);
+      }
+    }
+    const tk = (p) => p.asset.split(':').pop() + ' ' + stvStarsText(p.asset);
+    const msg = '🧹 <b>SUPERTREND V — riordino posizioni aperte</b>\n' +
+      'Posizioni in prova prima: ' + open.length + ' | restano: ' + kept.length + '/' + STV_MAX_OPEN + '\n' +
+      '✅ Tenute: ' + (kept.map(tk).join(', ') || '—') + '\n' +
+      (toTrend.length ? '🚫 Spostate, contro trend (EMA50 &lt; EMA200): ' + toTrend.map(p => p.asset.split(':').pop()).join(', ') + '\n' : '') +
+      (toCap.length ? '⏸ Spostate, oltre il tetto: ' + toCap.map(tk).join(', ') + '\n' : '') +
+      'Le spostate restano tracciate in ombra (blocchi a parte in /prova).';
+    console.log('Riordino STV: tenute', kept.length, '| trend', toTrend.length, '| tetto', toCap.length);
+    return msg;
+  } finally {
+    stvCleanupRunning = false;
+  }
+}
+
 // === Coda Supertrend V ===
 // Alla chiusura di ogni candela 4h arrivano molti segnali insieme: li si
 // raccoglie per STV_BATCH_MS e si processano dal voto più alto, così i posti
@@ -2034,4 +2101,6 @@ app.listen(PORT, async () => {
   setInterval(pingSupabase, 60 * 60 * 1000);
   pingSupabase();
   await reloadOpenPositions();
+  // Applica tetto e filtro trend alle posizioni STV aperte prima del 03/12
+  cleanupStvOpen(false).then(m => m && sendTelegram(m)).catch(e => console.error('Errore riordino STV:', e.message));
 });
