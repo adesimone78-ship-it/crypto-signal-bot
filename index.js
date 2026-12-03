@@ -203,6 +203,23 @@ const STV_SHADOW_ONLY = true;
 const STV_ORDER_DEFAULT = 5000;    // € di controvalore per le azioni
 const STV_MARGIN_PCT = 0.20;       // margine 20% (leva 5) sulle azioni CFD
 
+// Dal 03/12/2026 (backtest portafoglio 58 titoli, 4h, dal 2014):
+// - filtro di trend: entra solo se EMA50 > EMA200 sul 4h (PF 1,47 → 1,61
+//   con tetto 10; "prezzo > EMA200" invece peggiorava). La EMA la calcola il
+//   bot da Yahoo (barre 1h raggruppate a 4h): gli alert mandano trend fisso 1.
+// - tetto: massimo 10 posizioni STV aperte insieme. I segnali arrivano tutti
+//   alla chiusura della candela 4h: il bot li raccoglie per 90 secondi e
+//   apre prima quelli con più stelle. Gli esclusi restano tracciati in ombra.
+const STV_TREND_FILTER = true;
+const STV_MAX_OPEN = 10;
+const STV_BATCH_MS = 90 * 1000;
+
+// Tipi di ombra salvati in shadow_type (il resto è "ema" della strategia TEMA)
+// trend = STV contro trend EMA50/200, cap = STV oltre il tetto di posizioni
+const LABELED_SHADOW_TYPES = new Set(['duplicate', 'test', 'trend', 'cap']);
+// Ombre che NON sono filtri/doppioni della strategia principale TEMA
+const NON_MAIN_SHADOW = new Set(['test', 'trend', 'cap']);
+
 // Strategie che escono su segnale (non su TP/timeout)
 const SIGNAL_EXIT_STRATEGIES = {
   RSI2: { sl: RSI2_EMERGENCY_SL, shadowOnly: RSI2_SHADOW_ONLY, exitReason: 'chiusura sopra la media a 5 giorni.' },
@@ -289,22 +306,31 @@ const STV_RATING = {
   SPM: [1.87, 1.78],
   G: [1.54, 2.90]
 };
-function stvRatingLine(asset) {
+// Stelle e PF minimo del titolo (per ordinare i segnali che arrivano insieme)
+function stvScore(asset) {
   const r = STV_RATING[asset.split(':').pop()];
-  if (!r) return 'Voto: n.d. (titolo non testato)';
+  if (!r) return { stars: 0, minPf: 0 };
   const m = Math.min(r[0], r[1]);
   let st = m >= 1.8 ? 5 : m >= 1.65 ? 4 : m >= 1.5 ? 3 : m >= 1.3 ? 2 : 1;
   if (r[2]) st = Math.min(st, 3);
+  return { stars: st, minPf: m };
+}
+
+function stvRatingLine(asset) {
+  const r = STV_RATING[asset.split(':').pop()];
+  if (!r) return 'Voto: n.d. (titolo non testato)';
+  const st = stvScore(asset).stars;
   const f = (x) => x.toFixed(2).replace('.', ',');
   return 'Voto: ' + '★'.repeat(st) + '☆'.repeat(5 - st) + ' (PF ' + f(r[0]) + ' | recente ' + f(r[1]) + ')' +
     (r[2] ? ' ⚠️ speculativo' : '');
 }
 
-function buildStvEntryMessage(asset, direction, entry, lv, isTest) {
+function buildStvEntryMessage(asset, direction, entry, lv, isTest, note) {
   const fmt = (n) => fmtAsset(n, asset);
   return (isTest ? '🧪 ' : '') + '🔔 <b>SUPERTREND V — ENTRATA ' + direction + ' ' + asset.split(':').pop() + '</b>\n' +
     'Entry ' + fmt(entry) + ' | stop emergenza ' + fmt(lv.sl) + ' (−' + (STV_EMERGENCY_SL * 100) + '%)\n' +
     stvRatingLine(asset) + '\n' +
+    (note ? note + '\n' : '') +
     'Uscita: su segnale, al prossimo Sell (grafico 4h).\n' +
     (isTest ? 'Strategia in prova: tracciata in ombra, nessun trade reale.' : 'Size: €' + lv.order.toFixed(2) + ' (margine €' + lv.margin.toFixed(2) + ')');
 }
@@ -381,13 +407,13 @@ async function dbInsertTrade(pos, lv, isFiltered) {
         strategy: pos.strategy || 'TEMA',
         proxy_ratio: pos.proxyRatio || null,
         basis_ratio: pos.basisRatio || null,
-        ...((pos.shadowType === 'duplicate' || pos.shadowType === 'test') ? { shadow_type: pos.shadowType } : {})
+        ...(LABELED_SHADOW_TYPES.has(pos.shadowType) ? { shadow_type: pos.shadowType } : {})
       })
     });
     let data = await res.json();
     // Se la colonna shadow_type non esiste ancora su Supabase, riprova senza
     // (il trade viene comunque salvato, solo senza etichetta "doppione").
-    if (!Array.isArray(data) && (pos.shadowType === 'duplicate' || pos.shadowType === 'test')) {
+    if (!Array.isArray(data) && LABELED_SHADOW_TYPES.has(pos.shadowType)) {
       console.warn('Insert con shadow_type fallito, riprovo senza:', JSON.stringify(data));
       const res2 = await fetch(SUPABASE_URL + '/rest/v1/trades', {
         method: 'POST',
@@ -514,7 +540,7 @@ async function reloadOpenPositions() {
         dbId: r.id,
         proxyRatio: r.proxy_ratio ? parseFloat(r.proxy_ratio) : null,
         basisRatio: r.basis_ratio ? parseFloat(r.basis_ratio) : null,
-        shadowType: r.filtered === true ? ((r.shadow_type === 'duplicate' || r.shadow_type === 'test') ? r.shadow_type : 'ema') : null,
+        shadowType: r.filtered === true ? (LABELED_SHADOW_TYPES.has(r.shadow_type) ? r.shadow_type : 'ema') : null,
         strategy: r.strategy || 'TEMA'
       };
       if (r.filtered === true) { shadowPositions.push(pos); ombra++; }
@@ -688,6 +714,76 @@ async function fetchYahooFresh(symbol) {
       console.warn('Yahoo tentativo', i + 1, 'errore per', symbol + ':', e.message);
     }
     if (i < hosts.length - 1) await new Promise(r => setTimeout(r, 1500 * (i + 1)));
+  }
+  return null;
+}
+
+// === Trend EMA50/EMA200 sul 4h per Supertrend V (dal 03/12/2026) ===
+// Yahoo non ha barre a 4h: si scaricano le barre a 1h dell'ultimo anno e si
+// raggruppano come TradingView (blocchi di 4 ore dall'apertura di ogni
+// seduta: USA 9:30-13:30 e 13:30-16:00; Milano 9-13, 13-17, 17-17:30).
+// Ritorna 1 (EMA50 > EMA200), -1, oppure null se i dati non sono disponibili
+// (in quel caso il segnale non viene filtrato).
+const stvTrendCache = {};
+function hourlyTo4hCloses(ts, close, gmtoffset) {
+  const out = [];
+  let curDay = null, dayStart = 0, curB = -1, last = null;
+  for (let i = 0; i < ts.length; i++) {
+    const c = close[i];
+    if (c === null || c === undefined || !isFinite(c)) continue;
+    const lt = ts[i] + (gmtoffset || 0);
+    const day = Math.floor(lt / 86400);
+    if (day !== curDay) {
+      if (last !== null) out.push(last);
+      curDay = day; dayStart = lt; curB = 0; last = c;
+      continue;
+    }
+    const b = Math.floor((lt - dayStart) / 14400);
+    if (b !== curB) { out.push(last); curB = b; }
+    last = c;
+  }
+  if (last !== null) out.push(last);
+  return out;
+}
+function emaLast(values, n) {
+  if (values.length < n) return null;
+  let e = values.slice(0, n).reduce((a, b) => a + b, 0) / n;
+  const k = 2 / (n + 1);
+  for (let i = n; i < values.length; i++) e = values[i] * k + e * (1 - k);
+  return e;
+}
+async function stvTrend(asset) {
+  const sym = getYahooSymbol(asset);
+  if (!sym) return null;
+  const cached = stvTrendCache[sym];
+  if (cached && Date.now() - cached.at < 30 * 60 * 1000) return cached.v;
+  const hosts = ['query1', 'query2', 'query1'];
+  for (let i = 0; i < hosts.length; i++) {
+    try {
+      const res = await fetch('https://' + hosts[i] + '.finance.yahoo.com/v8/finance/chart/' + sym + '?interval=60m&range=1y', {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36',
+          'Accept': 'application/json'
+        }
+      });
+      const text = await res.text();
+      if (!text.includes('Too Many Requests')) {
+        const r = JSON.parse(text).chart.result[0];
+        const closes = hourlyTo4hCloses(r.timestamp || [], (r.indicators.quote[0] || {}).close || [], r.meta.gmtoffset);
+        const e50 = emaLast(closes, 50), e200 = emaLast(closes, 200);
+        if (e50 !== null && e200 !== null) {
+          const v = e50 > e200 ? 1 : -1;
+          stvTrendCache[sym] = { v, at: Date.now() };
+          console.log('Trend STV', sym, '| barre 4h:', closes.length, '| EMA50', e50.toFixed(2), 'EMA200', e200.toFixed(2), '→', v);
+          return v;
+        }
+        console.warn('Trend STV: barre insufficienti per', sym, closes.length);
+        return null;
+      }
+    } catch (e) {
+      console.warn('Trend STV tentativo', i + 1, 'fallito per', sym, e.message);
+    }
+    await new Promise(r => setTimeout(r, 1500 * (i + 1)));
   }
   return null;
 }
@@ -1029,7 +1125,7 @@ async function buildStatsMessage(trades) {
   if (!Array.isArray(trades)) return '📊 Errore lettura database.';
 
   const real = trades.filter(t => t.result !== null && t.filtered !== true);
-  const shadow = trades.filter(t => t.result !== null && t.filtered === true && t.shadow_type !== 'duplicate' && t.shadow_type !== 'test');
+  const shadow = trades.filter(t => t.result !== null && t.filtered === true && t.shadow_type !== 'duplicate' && !NON_MAIN_SHADOW.has(t.shadow_type));
   const testShadow = trades.filter(t => t.result !== null && t.filtered === true && t.shadow_type === 'test');
   const dupShadow = trades.filter(t => t.result !== null && t.filtered === true && t.shadow_type === 'duplicate');
 
@@ -1159,7 +1255,7 @@ function buildOpenPositions() {
   }
 
   // Filtrate dal trend EMA e doppioni (segnali della strategia principale)
-  const filt = shadowPositions.filter(p => p.shadowType !== 'test');
+  const filt = shadowPositions.filter(p => !NON_MAIN_SHADOW.has(p.shadowType));
   if (filt.length > 0) {
     msg += '━━━━━━━━━━━━━━━━━━\n';
     msg += '🚫 <b>FILTRATE DAL TREND EMA / DOPPIONI (' + filt.length + ')</b>\n';
@@ -1179,6 +1275,11 @@ function buildOpenPositions() {
       msg += '<b>' + lbl + '</b> (' + arr.length + '): ' +
         arr.map(p => p.asset.split(':').pop()).join(', ') + '\n';
     }
+  }
+  const stvOut = shadowPositions.filter(p => p.shadowType === 'trend' || p.shadowType === 'cap');
+  if (stvOut.length > 0) {
+    msg += 'Supertrend V esclusi (ombra): ' + stvOut.filter(p => p.shadowType === 'trend').length + ' contro trend, ' +
+      stvOut.filter(p => p.shadowType === 'cap').length + ' oltre il tetto\n';
   }
 
   msg += '━━━━━━━━━━━━━━━━━━';
@@ -1236,6 +1337,19 @@ function buildTestMessage(trades) {
         msg += '• ' + tk + ' ' + p.direction + ' @ ' + fmtAsset(p.entry, p.asset) + ' — ' + durText(p.openedAt) + r + '\n';
       });
     }
+  }
+  // Supertrend V: confronto con i segnali esclusi dal filtro trend e dal tetto
+  const allT = Array.isArray(trades) ? trades : [];
+  for (const [typ, lbl] of [['trend', '🚫 STV contro trend (esclusi)'], ['cap', '⏸ STV oltre il tetto (esclusi)']]) {
+    const c = allT.filter(t => t.filtered === true && t.shadow_type === typ && t.result !== null);
+    const o = shadowPositions.filter(p => p.shadowType === typ).length;
+    if (c.length === 0 && o === 0) continue;
+    msg += '━━━━━━━━━━━━━━━━━━\n<b>' + lbl + '</b>\n';
+    if (c.length > 0) {
+      const b = statBlock(c);
+      msg += 'Chiusi: ' + b.count + ' | ✅ ' + b.wins + ' ❌ ' + b.losses + ' | ' + b.rate + '% | ' + eur(b.pnl) + '\n';
+    }
+    msg += 'Aperti: ' + o + '\n';
   }
   msg += '━━━━━━━━━━━━━━━━━━';
   return msg;
@@ -1504,7 +1618,7 @@ async function pollTelegram() {
           'Stato: <b>' + (TREND_FILTER_ENABLED ? 'ATTIVO ✅' : 'DISATTIVO ❌') + '</b>\n' +
           'Regola: LONG solo se EMA150 > EMA250\n' +
           '        SHORT solo se EMA150 < EMA250\n' +
-          'Filtrate aperte ora: ' + shadowPositions.filter(p => p.shadowType !== 'test').length + '\n' +
+          'Filtrate aperte ora: ' + shadowPositions.filter(p => !NON_MAIN_SHADOW.has(p.shadowType)).length + '\n' +
           '━━━━━━━━━━━━━━━━━━\n' +
           'I segnali filtrati vengono tracciati in silenzio.\n' +
           'Usa /stats per il confronto con e senza filtro.';
@@ -1512,7 +1626,7 @@ async function pollTelegram() {
       } else if (text === '/filtrati') {
         const trades = await dbGetStats();
         // Solo filtrati dal trend EMA e doppioni: le strategie in prova sono in /prova
-        const shadow = Array.isArray(trades) ? trades.filter(t => t.filtered === true && t.shadow_type !== 'test') : [];
+        const shadow = Array.isArray(trades) ? trades.filter(t => t.filtered === true && !NON_MAIN_SHADOW.has(t.shadow_type)) : [];
         const chiusi = shadow.filter(t => t.result !== null);
         if (shadow.length === 0) {
           reply = '🚫 <b>SEGNALI FILTRATI</b>\n━━━━━━━━━━━━━━━━━━\nNessun segnale filtrato finora.';
@@ -1569,29 +1683,13 @@ async function pollTelegram() {
     pollingInFlight = false;
   }
 }
-app.post('/webhook', async (req, res) => {
-  try {
-    let body = req.body;
-    let rawText = null;
-    if (typeof body === 'string') {
-      rawText = body;
-      try {
-        // Ripara i placeholder TradingView non numerici più comuni
-        const fixed = body
-          .replace(/:\s*NaN\b/g, ':null')
-          .replace(/:\s*(?=[,}])/g, ':null');
-        body = JSON.parse(fixed);
-        console.log('Webhook text/plain riparato:', rawText);
-      } catch (e) {
-        console.warn('Webhook text/plain NON interpretabile:', rawText);
-        body = {};
-      }
-    }
-    body = body || {};
+// Logica di un segnale (entrata o uscita). Ritorna { status, json }.
+async function handleSignal(body, rawText, ctx = {}) {
+  const reply = (status, json) => ({ status, json });
     const { asset, direction, entry, sl, tp, trend } = body;
     const strategy = (body.strategy || 'TEMA').toString().toUpperCase();
     console.log('Webhook ricevuto:', JSON.stringify(body),
-      '| content-type:', req.headers['content-type'] || '-');
+      '| content-type:', ctx.contentType || '-');
 
     if (!asset || !direction || !entry) {
       console.log('Payload vuoto o incompleto — ignorato');
@@ -1602,7 +1700,7 @@ app.post('/webhook', async (req, res) => {
         entry: entry ? parseFloat(entry) : null,
         outcome: 'rejected_invalid_payload'
       });
-      return res.status(400).json({ error: 'Parametri mancanti' });
+      return reply(400, { error: 'Parametri mancanti' });
     }
 
     let assetUp = asset.toUpperCase().replace(/_DLY$/, '');
@@ -1633,17 +1731,19 @@ app.post('/webhook', async (req, res) => {
         const si = shadowPositions.indexOf(pos); if (si >= 0) shadowPositions.splice(si, 1);
         const ore = Math.round((Date.now() - new Date(pos.openedAt)) / 3600000);
         const pct = (diff / pos.entry * 100).toFixed(2);
+        // Le ombre STV escluse (trend/tetto) si chiudono in silenzio
+        if (pos.shadowType === 'trend' || pos.shadowType === 'cap') continue;
         await sendTelegram((pos.shadowType ? '🧪 ' : '') + '🔔 <b>' + stratLabel + ' — USCITA ' + assetUp.split(':').pop() + '</b>\n' +
           'Ingresso ' + fmtAsset(pos.entry, assetUp) + ' → uscita ' + fmtAsset(entryNum, assetUp) + ' (' + (diff >= 0 ? '+' : '') + pct + '%)\n' +
           (result === 'WIN' ? '✅' : '❌') + ' P&L' + (pos.shadowType ? ' simulato' : '') + ': <b>' + (pnlEur >= 0 ? '+€' : '-€') + Math.abs(pnlEur).toFixed(2) + '</b> | durata ' + ore + 'h\n' +
           'Motivo: ' + sxs.exitReason);
       }
-      return res.json({ ok: true, exit: true, closed: toClose.length });
+      return reply(200, { ok: true, exit: true, closed: toClose.length });
     }
 
     if (dir === 'EXIT') {
       logSignal({ asset: assetUp, raw_direction: 'EXIT ' + strategy, entry: entryNum, outcome: 'rejected_exit_strategia_sconosciuta' });
-      return res.status(400).json({ error: 'EXIT non gestito per la strategia ' + strategy });
+      return reply(400, { error: 'EXIT non gestito per la strategia ' + strategy });
     }
 
     // Doppione solo se c'è già una posizione REALE sull'asset (della stessa
@@ -1689,7 +1789,7 @@ app.post('/webhook', async (req, res) => {
         trend_raw: trendRaw,
         outcome: 'rejected_sl_anomalo'
       });
-      return res.json({ ok: false, skipped: true, reason: 'SL anomalo: ' + lv.sl });
+      return reply(200, { ok: false, skipped: true, reason: 'SL anomalo: ' + lv.sl });
     }
 
     const trendValue = trendRaw;
@@ -1707,6 +1807,25 @@ app.post('/webhook', async (req, res) => {
     }
 
     if (isDuplicate) isFiltered = true;  // doppione → sempre ombra
+
+    // Supertrend V: filtro trend EMA50/EMA200 sul 4h e tetto di posizioni
+    let stvExcluded = null;  // 'trend' | 'cap'
+    let stvTrendUsed = null;
+    if (strategy === 'STV' && finalDir === 'LONG' && !isDuplicate) {
+      if (STV_TREND_FILTER) {
+        stvTrendUsed = (trendValue !== null && !isNaN(trendValue) && trendValue < 0) ? -1 : await stvTrend(assetUp);
+        if (stvTrendUsed === -1) stvExcluded = 'trend';
+      }
+      if (!stvExcluded) {
+        const openStv = positions.concat(shadowPositions)
+          .filter(p => p.strategy === 'STV' && (!p.shadowType || p.shadowType === 'test')).length;
+        if (openStv >= STV_MAX_OPEN) stvExcluded = 'cap';
+      }
+      if (stvExcluded) {
+        isFiltered = true;
+        console.log('STV escluso (' + stvExcluded + '):', assetUp);
+      }
+    }
 
     // Asset in prova: il segnale sarebbe un trade reale → ombra 'test'
     const isTest = !isFiltered && (SHADOW_ONLY_ASSETS.has(assetUp) || !!(sxs && sxs.shadowOnly));
@@ -1759,9 +1878,9 @@ app.post('/webhook', async (req, res) => {
 
     const pos = {
       asset: assetUp, direction: finalDir, entry: entryNum,
-      sl: lv.sl, tp: lv.tp, openedAt: new Date(), trend: trendValue,
+      sl: lv.sl, tp: lv.tp, openedAt: new Date(), trend: stvTrendUsed !== null ? stvTrendUsed : trendValue,
       proxyRatio: proxyRatio, basisRatio: basisRatio,
-      shadowType: isDuplicate ? 'duplicate' : isTest ? 'test' : (isFiltered ? 'ema' : null),
+      shadowType: isDuplicate ? 'duplicate' : stvExcluded ? stvExcluded : isTest ? 'test' : (isFiltered ? 'ema' : null),
       strategy: KNOWN_STRATEGIES.has(strategy) ? strategy : 'TEMA'
     };
 
@@ -1773,19 +1892,21 @@ app.post('/webhook', async (req, res) => {
       sl_raw: sl !== undefined ? parseFloat(sl) : null,
       tp_raw: tp !== undefined ? parseFloat(tp) : null,
       trend_raw: trendRaw,
-      outcome: isTest ? 'shadow_test' : isFiltered ? 'filtered_ema' : 'executed'
+      outcome: stvExcluded ? 'shadow_stv_' + stvExcluded : isTest ? 'shadow_test' : isFiltered ? 'filtered_ema' : 'executed'
     });
 
     if (isFiltered) {
       shadowPositions.push(pos);
+      // Gli STV esclusi (trend/tetto) finiscono nel riepilogo del gruppo di segnali
+      if (stvExcluded) return reply(200, { ok: true, skipped: true, shadow: true, stvExcluded });
       await sendTelegram(strategy === 'TREND'
         ? buildTrendEntryMessage(assetUp, finalDir, entryNum, lv, isTest)
         : strategy === 'STV'
-        ? buildStvEntryMessage(assetUp, finalDir, entryNum, lv, isTest)
+        ? buildStvEntryMessage(assetUp, finalDir, entryNum, lv, isTest, ctx.note)
         : strategy === 'RSI2'
         ? buildRsi2EntryMessage(assetUp, finalDir, entryNum, lv, isTest)
         : buildShadowMessage(assetUp, finalDir, entryNum, lv, trendValue, conflictInfo, isTest));
-      return res.json({ ok: true, skipped: true, shadow: true,
+      return reply(200, { ok: true, skipped: true, shadow: true,
         reason: isDuplicate ? 'posizione già aperta' : isTest ? 'asset in prova' : 'contro-trend EMA' });
     }
 
@@ -1794,12 +1915,101 @@ app.post('/webhook', async (req, res) => {
     await sendTelegram(strategy === 'TREND'
       ? buildTrendEntryMessage(assetUp, finalDir, entryNum, lv, false)
       : strategy === 'STV'
-      ? buildStvEntryMessage(assetUp, finalDir, entryNum, lv, false)
+      ? buildStvEntryMessage(assetUp, finalDir, entryNum, lv, false, ctx.note)
       : strategy === 'RSI2'
       ? buildRsi2EntryMessage(assetUp, finalDir, entryNum, lv, false)
       : buildEntryMessage(assetUp, finalDir, entryNum, lv, stats, trendValue));
-    res.json({ ok: true });
+    return reply(200, { ok: true });
 
+}
+
+// === Coda Supertrend V ===
+// Alla chiusura di ogni candela 4h arrivano molti segnali insieme: li si
+// raccoglie per STV_BATCH_MS e si processano dal voto più alto, così i posti
+// del tetto (STV_MAX_OPEN) vanno ai titoli con più stelle.
+let stvQueue = [];
+let stvTimer = null;
+function stvStarsText(asset) {
+  const s = stvScore(asset).stars;
+  return s ? '★'.repeat(s) : 'n.d.';
+}
+async function flushStvQueue() {
+  const batch = stvQueue;
+  stvQueue = [];
+  stvTimer = null;
+  const seen = new Set();
+  const items = [];
+  for (const it of batch) {
+    const k = stockKey(String(it.body.asset).toUpperCase().replace(/_DLY$/, ''));
+    if (seen.has(k)) continue;
+    seen.add(k);
+    items.push(it);
+  }
+  items.sort((a, b) => {
+    const sa = stvScore(a.body.asset), sb = stvScore(b.body.asset);
+    return (sb.stars - sa.stars) || (sb.minPf - sa.minPf);
+  });
+  const rep = { ok: [], trend: [], cap: [] };
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const tk = String(it.body.asset).split(':').pop().replace(/_DLY$/, '');
+    try {
+      const r = await handleSignal(it.body, it.rawText, {
+        contentType: it.contentType,
+        note: items.length > 1 ? 'Priorità: ' + (i + 1) + '° su ' + items.length + ' segnali arrivati insieme.' : null
+      });
+      const ex = r.json && r.json.stvExcluded;
+      if (ex === 'trend') rep.trend.push(tk);
+      else if (ex === 'cap') rep.cap.push(tk + ' ' + stvStarsText(it.body.asset));
+      else if (r.json && r.json.ok) rep.ok.push(tk);
+    } catch (e) {
+      console.error('Errore segnale STV in coda:', tk, e.message);
+    }
+  }
+  console.log('Coda STV processata:', items.length, 'segnali | entrati:', rep.ok.length,
+    '| contro trend:', rep.trend.length, '| oltre tetto:', rep.cap.length);
+  if (rep.trend.length || rep.cap.length) {
+    const openStv = positions.concat(shadowPositions)
+      .filter(p => p.strategy === 'STV' && (!p.shadowType || p.shadowType === 'test')).length;
+    let msg = '📋 <b>SUPERTREND V — riepilogo segnali</b>\n' +
+      'Arrivati: ' + items.length + ' | entrati: ' + rep.ok.length +
+      ' | posizioni aperte: ' + openStv + '/' + STV_MAX_OPEN + '\n';
+    if (rep.trend.length) msg += '🚫 Contro trend (EMA50 &lt; EMA200): ' + rep.trend.join(', ') + '\n';
+    if (rep.cap.length) msg += '⏸ Oltre il tetto di ' + STV_MAX_OPEN + ' posizioni: ' + rep.cap.join(', ') + '\n';
+    msg += 'Gli esclusi sono tracciati in ombra, fuori dalle statistiche della prova.';
+    await sendTelegram(msg);
+  }
+}
+
+app.post('/webhook', async (req, res) => {
+  try {
+    let body = req.body;
+    let rawText = null;
+    if (typeof body === 'string') {
+      rawText = body;
+      try {
+        // Ripara i placeholder TradingView non numerici più comuni
+        const fixed = body
+          .replace(/:\s*NaN\b/g, ':null')
+          .replace(/:\s*(?=[,}])/g, ':null');
+        body = JSON.parse(fixed);
+        console.log('Webhook text/plain riparato:', rawText);
+      } catch (e) {
+        console.warn('Webhook text/plain NON interpretabile:', rawText);
+        body = {};
+      }
+    }
+    body = body || {};
+    const strategyName = (body.strategy || 'TEMA').toString().toUpperCase();
+    const dirName = (body.direction || '').toString().toUpperCase();
+    if (strategyName === 'STV' && dirName && dirName !== 'EXIT' && body.asset && body.entry) {
+      console.log('Webhook STV in coda:', JSON.stringify(body));
+      stvQueue.push({ body, rawText, contentType: req.headers['content-type'] });
+      if (!stvTimer) stvTimer = setTimeout(() => { flushStvQueue().catch(e => console.error('Errore coda STV:', e.message)); }, STV_BATCH_MS);
+      return res.json({ ok: true, queued: true });
+    }
+    const r = await handleSignal(body, rawText, { contentType: req.headers['content-type'] });
+    return res.status(r.status || 200).json(r.json);
   } catch (e) {
     console.error('Errore webhook:', e.message);
     res.status(500).json({ error: e.message });
