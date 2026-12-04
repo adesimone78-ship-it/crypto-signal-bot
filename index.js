@@ -944,6 +944,106 @@ async function getFallbackBasisRatio(asset) {
   return null;
 }
 
+// === Prezzi da TradingView (scanner pubblico), dal 04/12/2026 ===
+// Yahoo blocca il server Render (429) e i controlli SL/TP ripiegavano su stime
+// da ETF. Lo scanner di TradingView dà il prezzo CASH/CFD in tempo reale (gli
+// stessi mercati degli alert), quindi niente conversione future→cash.
+// NAS100/US500: nello scanner non c'è un CFD in tempo reale → restano sulla
+// catena precedente (Yahoo future + basis, poi proxy ETF).
+const TV_PRICE_MAP = {
+  XAU: 'OANDA:XAUUSD', 'CMCMARKETS:GOLD': 'OANDA:XAUUSD', 'CMCMARKETS:GOLDQ2026': 'OANDA:XAUUSD',
+  XAGUSD: 'TVC:SILVER', 'CMCMARKETS:SILVER': 'TVC:SILVER', 'CMCMARKETS:SILVERU2026': 'TVC:SILVER',
+  SILVERN2026: 'TVC:SILVER', 'CMCMARKETS:SILVERN2026': 'TVC:SILVER',
+  'CMCMARKETS:PLATINUM': 'TVC:PLATINUM',
+  USOIL: 'FX:USOIL', 'EASYMARKETS:OILUSD': 'FX:USOIL',
+  'FOREXCOM:GER40': 'OANDA:DE30EUR',
+  BTC: 'COINBASE:BTCUSD', 'CMCMARKETS:BTCUSD': 'COINBASE:BTCUSD',
+  ETH: 'COINBASE:ETHUSD', 'CMCMARKETS:ETHUSD': 'COINBASE:ETHUSD',
+  XRP: 'BINANCE:XRPUSDT', 'CMCMARKETS:XRPUSD': 'BINANCE:XRPUSDT',
+  SOL: 'COINBASE:SOLUSD'
+};
+const tvPriceStats = { ok: 0, fail: 0, lastErr: null, lastOkAt: null };
+const tvStockSymbol = {};   // ticker USA → simbolo completo (NASDAQ:AAPL, NYSE:JPM…)
+async function tvScan(market, body) {
+  const res = await fetch('https://scanner.tradingview.com/' + market + '/scan', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Origin': 'https://www.tradingview.com',
+      'Referer': 'https://www.tradingview.com/',
+      'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36'
+    },
+    body: JSON.stringify(body)
+  });
+  const text = await res.text();
+  if (!res.ok) throw new Error('scanner HTTP ' + res.status + ' ' + text.slice(0, 60));
+  return JSON.parse(text);
+}
+// Per i titoli USA gli alert usano BATS:, lo scanner vuole la borsa principale
+async function resolveTvStocks(tickers) {
+  const need = tickers.filter(t => !tvStockSymbol[t]);
+  if (!need.length) return;
+  const j = await tvScan('america', {
+    filter: [{ left: 'name', operation: 'in_range', right: need }],
+    columns: ['name', 'exchange'], range: [0, 500]
+  });
+  const pref = ['NASDAQ', 'NYSE', 'AMEX', 'NYSE ARCA', 'BATS'];
+  const best = {};
+  for (const d of (j.data || [])) {
+    const [ex, tk] = d.s.split(':');
+    const rank = pref.indexOf(ex) >= 0 ? pref.indexOf(ex) : 9;
+    if (!best[tk] || rank < best[tk].rank) best[tk] = { s: d.s, rank };
+  }
+  for (const tk in best) tvStockSymbol[tk] = best[tk].s;
+}
+function tvSymbolFor(asset) {
+  if (TV_PRICE_MAP[asset]) return TV_PRICE_MAP[asset];
+  if (isStockAsset(asset)) {
+    const [ex, tk] = asset.split(':');
+    if (ex === 'MIL' || ex === 'MIL_LS') return 'MIL:' + tk;
+    if (ex === 'XETR' || ex === 'EURONEXT') return ex + ':' + tk;
+    return tvStockSymbol[tk] || (ex !== 'BATS' ? asset : null);
+  }
+  return null;
+}
+// Un'unica richiesta per tutti gli asset aperti (chiamata a ogni giro di controllo)
+async function refreshTvPrices(assets) {
+  try {
+    const usTk = assets.filter(a => isStockAsset(a) && /^(NASDAQ|NYSE|AMEX|BATS):/.test(a)).map(a => a.split(':')[1]);
+    if (usTk.length) await resolveTvStocks([...new Set(usTk)]);
+    const syms = [...new Set(assets.map(tvSymbolFor).filter(Boolean))];
+    if (!syms.length) return;
+    const j = await tvScan('global', { symbols: { tickers: syms, query: { types: [] } }, columns: ['close'] });
+    let n = 0;
+    for (const d of (j.data || [])) {
+      const p = d.d && d.d[0];
+      if (p && p > 0) { priceCache['TV_' + d.s] = { price: p, at: Date.now() }; n++; }
+    }
+    tvPriceStats.ok += n;
+    tvPriceStats.lastOkAt = new Date().toISOString();
+    if (n < syms.length) { tvPriceStats.fail += syms.length - n; tvPriceStats.lastErr = 'mancanti ' + (syms.length - n) + ' su ' + syms.length; }
+  } catch (e) {
+    tvPriceStats.fail++;
+    tvPriceStats.lastErr = e.message;
+    console.warn('Prezzi TradingView non disponibili:', e.message);
+  }
+}
+function getTvPrice(asset) {
+  const sym = tvSymbolFor(asset);
+  if (!sym) return null;
+  const c = priceCache['TV_' + sym];
+  return (c && Date.now() - c.at < 5 * 60 * 1000) ? c.price : null;
+}
+// Prezzo per il controllo di SL/TP: TradingView (già cash) se c'è, altrimenti
+// la catena precedente con la conversione future→cash (basisRatio).
+async function getCheckPrice(pos) {
+  const tv = getTvPrice(pos.asset);
+  if (tv !== null) return tv;
+  const raw = await getPrice(pos.asset);
+  if (raw === null) return null;
+  return pos.basisRatio ? raw * pos.basisRatio : raw;
+}
+
 async function getPrice(asset) {
   try {
 
@@ -1550,13 +1650,14 @@ function evaluatePosition(pos, price) {
 }
 
 async function checkPositions() {
+  // Prezzi TradingView per tutti gli asset aperti in un'unica richiesta
+  await refreshTvPrices([...new Set(positions.concat(shadowPositions).map(p => p.asset))]);
   // --- Posizioni reali ---
   for (let i = positions.length - 1; i >= 0; i--) {
     const pos = positions[i];
     try {
-      const rawPrice = await getPrice(pos.asset);
-      if (rawPrice === null) continue;
-      const price = pos.basisRatio ? rawPrice * pos.basisRatio : rawPrice;
+      const price = await getCheckPrice(pos);
+      if (price === null) continue;
       const out = evaluatePosition(pos, price);
       if (!out) continue;
 
@@ -1590,9 +1691,8 @@ async function checkPositions() {
   for (let i = shadowPositions.length - 1; i >= 0; i--) {
     const pos = shadowPositions[i];
     try {
-      const rawPrice = await getPrice(pos.asset);
-      if (rawPrice === null) continue;
-      const price = pos.basisRatio ? rawPrice * pos.basisRatio : rawPrice;
+      const price = await getCheckPrice(pos);
+      if (price === null) continue;
       const out = evaluatePosition(pos, price);
       if (!out) continue;
 
@@ -2262,7 +2362,7 @@ app.post('/webhook', async (req, res) => {
 app.get('/', (req, res) => res.send('Bot attivo ✅'));
 // Stato sintetico per controlli esterni (nessun dato sensibile): versione
 // del codice e conteggio delle posizioni aperte per tipo.
-const BOT_VERSION = '2026-12-04f calendario notizie da TradingView';
+const BOT_VERSION = '2026-12-04g prezzi SL/TP da TradingView';
 app.get('/health', (req, res) => {
   const count = (arr, f) => arr.filter(f).length;
   const stv = shadowPositions.concat(positions).filter(p => p.strategy === 'STV');
@@ -2280,6 +2380,8 @@ app.get('/health', (req, res) => {
     stvQueue: stvQueue.length,
     stvCleanupRunning,
     stvTrendStats,
+    tvPriceStats,
+    tvPricesCached: Object.keys(priceCache).filter(k => k.startsWith('TV_')).length,
     news: { events: newsEvents.length, fetchedAt: newsFetchedAt ? new Date(newsFetchedAt).toISOString() : null, lastErr: newsLastErr, next: newsEvents.filter(e => e.t > Date.now()).slice(0, 3).map(e => new Date(e.t).toISOString() + ' ' + e.title) }
   });
 });
