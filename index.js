@@ -2,6 +2,7 @@ const express = require('express');
 const fetch = require('node-fetch');
 
 const app = express();
+const BOT_STARTED_AT = new Date().toISOString();
 app.use(express.json());
 // TradingView invia il messaggio come text/plain quando NON è un JSON valido
 // (es. un {{plot_N}} che vale NaN o è vuoto). Senza questo parser quei
@@ -1712,6 +1713,10 @@ async function handleSignal(body, rawText, ctx = {}) {
 
     const dir = direction.toUpperCase();
     const entryNum = roundPrice(parseFloat(entry), assetUp);
+    if (!isFinite(entryNum) || entryNum <= 0) {
+      logSignal({ asset: assetUp, raw_direction: dir, entry: null, outcome: 'rejected_entry_non_valido' });
+      return reply(400, { error: 'Prezzo di entrata non valido: ' + entry });
+    }
     const trendRaw = (trend !== undefined && trend !== null) ? parseFloat(trend) : null;
 
     // === Strategia RSI2 (Connors): uscita su segnale ===
@@ -2085,6 +2090,27 @@ app.post('/webhook', async (req, res) => {
 
 
 app.get('/', (req, res) => res.send('Bot attivo ✅'));
+// Stato sintetico per controlli esterni (nessun dato sensibile): versione
+// del codice e conteggio delle posizioni aperte per tipo.
+const BOT_VERSION = '2026-12-04 STV trend+tetto+riordino';
+app.get('/health', (req, res) => {
+  const count = (arr, f) => arr.filter(f).length;
+  const stv = shadowPositions.concat(positions).filter(p => p.strategy === 'STV');
+  res.json({
+    version: BOT_VERSION,
+    startedAt: BOT_STARTED_AT,
+    real: positions.length,
+    shadow: shadowPositions.length,
+    stv: {
+      real: count(positions, p => p.strategy === 'STV'),
+      test: count(stv, p => p.shadowType === 'test'),
+      trend: count(stv, p => p.shadowType === 'trend'),
+      cap: count(stv, p => p.shadowType === 'cap')
+    },
+    stvQueue: stvQueue.length,
+    stvCleanupRunning
+  });
+});
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, async () => {
