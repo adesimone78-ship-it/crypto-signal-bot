@@ -236,16 +236,25 @@ let newsFetchedAt = 0;
 let newsLastErr = null;
 async function refreshNewsCalendar() {
   const all = [];
+  const errs = [];
+  // nextweek esiste solo da metà settimana in poi: un 404 lì è normale
   for (const f of ['ff_calendar_thisweek.json', 'ff_calendar_nextweek.json']) {
     try {
-      const res = await fetch('https://nfs.faireconomy.media/' + f, { headers: { 'User-Agent': 'Mozilla/5.0' } });
-      if (!res.ok) { newsLastErr = f + ' HTTP ' + res.status; continue; }
-      const data = await res.json();
+      const res = await fetch('https://nfs.faireconomy.media/' + f, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36',
+          'Accept': 'application/json'
+        }
+      });
+      const text = await res.text();
+      if (!res.ok) { if (!(f.includes('next') && res.status === 404)) errs.push(f + ' HTTP ' + res.status + ' ' + text.slice(0, 60)); continue; }
+      const data = JSON.parse(text);
       if (Array.isArray(data)) all.push(...data);
     } catch (e) {
-      newsLastErr = f + ': ' + e.message;
+      errs.push(f + ': ' + e.message);
     }
   }
+  newsLastErr = errs.length ? errs.join(' | ') : null;
   const ev = all.filter(x => x && x.country === 'USD' && x.impact === 'High' && x.date)
     .map(x => ({ t: Date.parse(x.date), title: x.title }))
     .filter(x => isFinite(x.t));
@@ -2075,7 +2084,7 @@ async function dbSetShadowType(dbId, shadowType) {
 let stvCleanupRunning = false;
 // Riordino completo una tantum: oltre a quella data parte solo se le
 // posizioni STV in prova superano il tetto (o a mano con /riordina_stv).
-const STV_FULL_REORDER_DATE = '2026-12-04';
+const STV_FULL_REORDER_DATE = 'fatto il 2026-12-04';
 async function cleanupStvOpen(force) {
   if (stvCleanupRunning) return 'Riordino già in corso.';
   const realStv = positions.filter(p => p.strategy === 'STV').length;
@@ -2223,7 +2232,7 @@ app.post('/webhook', async (req, res) => {
 app.get('/', (req, res) => res.send('Bot attivo ✅'));
 // Stato sintetico per controlli esterni (nessun dato sensibile): versione
 // del codice e conteggio delle posizioni aperte per tipo.
-const BOT_VERSION = '2026-12-04d notizie USA + trend da TradingView';
+const BOT_VERSION = '2026-12-04e calendario notizie piu robusto';
 app.get('/health', (req, res) => {
   const count = (arr, f) => arr.filter(f).length;
   const stv = shadowPositions.concat(positions).filter(p => p.strategy === 'STV');
@@ -2261,7 +2270,10 @@ app.listen(PORT, async () => {
   pingSupabase();
   await reloadOpenPositions();
   refreshNewsCalendar();
-  setInterval(refreshNewsCalendar, 3 * 60 * 60 * 1000);
+  // ogni 3 ore; se il calendario è vuoto (errore), riprova ogni 20 minuti
+  setInterval(() => {
+    if (!newsFetchedAt || Date.now() - newsFetchedAt > 3 * 60 * 60 * 1000) refreshNewsCalendar();
+  }, 20 * 60 * 1000);
   // Applica tetto e filtro trend alle posizioni STV aperte prima del 03/12
   cleanupStvOpen(new Date().toISOString().slice(0, 10) === STV_FULL_REORDER_DATE).then(m => m && sendTelegram(m)).catch(e => console.error('Errore riordino STV:', e.message));
 });
