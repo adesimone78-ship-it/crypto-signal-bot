@@ -217,9 +217,64 @@ const STV_BATCH_MS = 90 * 1000;
 
 // Tipi di ombra salvati in shadow_type (il resto è "ema" della strategia TEMA)
 // trend = STV contro trend EMA50/200, cap = STV oltre il tetto di posizioni
-const LABELED_SHADOW_TYPES = new Set(['duplicate', 'test', 'trend', 'cap']);
+const LABELED_SHADOW_TYPES = new Set(['duplicate', 'test', 'trend', 'cap', 'news']);
 // Ombre che NON sono filtri/doppioni della strategia principale TEMA
-const NON_MAIN_SHADOW = new Set(['test', 'trend', 'cap']);
+const NON_MAIN_SHADOW = new Set(['test', 'trend', 'cap', 'news']);
+
+// === Filtro notizie USA (dal 04/12/2026, IN PROVA: solo ombra) ===
+// Il 04/12 gli short su oro, argento, platino, NAS100 e GER40 sono stati
+// fermati tutti dal rialzo delle 14:30 (dato occupazione USA). Per misurare se
+// conviene, i segnali TEMA che arrivano da NEWS_BEFORE_H ore prima a
+// NEWS_AFTER_H ore dopo una notizia USA ad alto impatto vengono tracciati in
+// ombra ('news') invece di diventare trade. Calendario: ForexFactory (JSON
+// pubblico, settimana corrente e successiva), aggiornato ogni 3 ore.
+const NEWS_FILTER_ENABLED = true;
+const NEWS_BEFORE_H = 4;
+const NEWS_AFTER_H = 1;
+let newsEvents = [];
+let newsFetchedAt = 0;
+let newsLastErr = null;
+async function refreshNewsCalendar() {
+  const all = [];
+  for (const f of ['ff_calendar_thisweek.json', 'ff_calendar_nextweek.json']) {
+    try {
+      const res = await fetch('https://nfs.faireconomy.media/' + f, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+      if (!res.ok) { newsLastErr = f + ' HTTP ' + res.status; continue; }
+      const data = await res.json();
+      if (Array.isArray(data)) all.push(...data);
+    } catch (e) {
+      newsLastErr = f + ': ' + e.message;
+    }
+  }
+  const ev = all.filter(x => x && x.country === 'USD' && x.impact === 'High' && x.date)
+    .map(x => ({ t: Date.parse(x.date), title: x.title }))
+    .filter(x => isFinite(x.t));
+  if (ev.length > 0 || all.length > 0) {
+    newsEvents = ev;
+    newsFetchedAt = Date.now();
+    console.log('Calendario notizie USA aggiornato:', ev.length, 'eventi ad alto impatto');
+  }
+}
+function newsNear(ts) {
+  if (!NEWS_FILTER_ENABLED) return null;
+  const hits = newsEvents.filter(e => ts >= e.t - NEWS_BEFORE_H * 3600000 && ts <= e.t + NEWS_AFTER_H * 3600000);
+  if (!hits.length) return null;
+  const t = hits[0].t;
+  return { t, titles: [...new Set(hits.filter(h => h.t === t).map(h => h.title))] };
+}
+
+// Trend EMA50/EMA200 sul 4h dei titoli STV al 03/12/2026 sera, calcolato sui
+// dati TradingView (backtest): serve al riordino delle posizioni aperte prima
+// che gli alert mandassero il trend (Yahoo blocca il server del bot).
+const STV_TREND_SNAPSHOT_DOWN = new Set(['AMD', 'BABA', 'BAC', 'CAT', 'COIN', 'CRM', 'FUTU', 'GOOGL', 'GS', 'HOOD',
+  'INTC', 'JPM', 'LRCX', 'META', 'MNST', 'MRVL', 'MSTR', 'MU', 'NFLX', 'NVAX', 'NVDA', 'RGTI', 'SCHW', 'SMR', 'TSM',
+  'BAMI', 'CMB', 'DAN', 'EQUI', 'MB', 'PST', 'RCS', 'STMMI', 'TIT', 'UCG', 'UNI']);
+const STV_TREND_SNAPSHOT_UP = new Set(['FRO', 'HD', 'BTI', 'CCL', 'GME', 'TSLA', 'PANW', 'ACN', 'PLTR', 'AAPL',
+  'MSFT', 'LLY', 'ABBV', 'RACE', 'AMGN', 'TEN', 'ENI', 'ENAV', 'CE', 'WBD', 'SPM', 'G']);
+function stvTrendSnapshot(asset) {
+  const tk = asset.split(':').pop();
+  return STV_TREND_SNAPSHOT_DOWN.has(tk) ? -1 : STV_TREND_SNAPSHOT_UP.has(tk) ? 1 : null;
+}
 
 // Strategie che escono su segnale (non su TP/timeout)
 const SIGNAL_EXIT_STRATEGIES = {
@@ -1378,7 +1433,7 @@ function buildTestMessage(trades) {
   }
   // Supertrend V: confronto con i segnali esclusi dal filtro trend e dal tetto
   const allT = Array.isArray(trades) ? trades : [];
-  for (const [typ, lbl] of [['trend', '🚫 STV contro trend (esclusi)'], ['cap', '⏸ STV oltre il tetto (esclusi)']]) {
+  for (const [typ, lbl] of [['trend', '🚫 STV contro trend (esclusi)'], ['cap', '⏸ STV oltre il tetto (esclusi)'], ['news', '📰 Segnali vicini a notizie USA (ombra)']]) {
     const c = allT.filter(t => t.filtered === true && t.shadow_type === typ && t.result !== null);
     const o = shadowPositions.filter(p => p.shadowType === typ).length;
     if (c.length === 0 && o === 0) continue;
@@ -1858,7 +1913,12 @@ async function handleSignal(body, rawText, ctx = {}) {
     let stvTrendUsed = null;
     if (strategy === 'STV' && finalDir === 'LONG' && !isDuplicate) {
       if (STV_TREND_FILTER) {
-        stvTrendUsed = (trendValue !== null && !isNaN(trendValue) && trendValue < 0) ? -1 : await stvTrend(assetUp);
+        // Dal 04/12 gli alert mandano "t50": 1/-1 (EMA50 vs EMA200 sul 4h,
+        // calcolato da TradingView). Yahoo resta solo come ripiego.
+        const t50 = parseFloat(body.t50);
+        stvTrendUsed = (t50 === 1 || t50 === -1) ? t50
+          : (trendValue !== null && !isNaN(trendValue) && trendValue < 0) ? -1
+          : await stvTrend(assetUp);
         if (stvTrendUsed === -1) stvExcluded = 'trend';
       }
       if (!stvExcluded) {
@@ -1869,6 +1929,16 @@ async function handleSignal(body, rawText, ctx = {}) {
       if (stvExcluded) {
         isFiltered = true;
         console.log('STV escluso (' + stvExcluded + '):', assetUp);
+      }
+    }
+
+    // Notizie USA ad alto impatto vicine → ombra 'news' (solo strategia TEMA)
+    let newsHit = null;
+    if (!sxs && !isFiltered && NEWS_FILTER_ENABLED) {
+      newsHit = newsNear(Date.now());
+      if (newsHit) {
+        isFiltered = true;
+        console.log('Segnale vicino a notizia USA → ombra news:', assetUp, finalDir, newsHit.titles.join(', '));
       }
     }
 
@@ -1925,7 +1995,7 @@ async function handleSignal(body, rawText, ctx = {}) {
       asset: assetUp, direction: finalDir, entry: entryNum,
       sl: lv.sl, tp: lv.tp, openedAt: new Date(), trend: stvTrendUsed !== null ? stvTrendUsed : trendValue,
       proxyRatio: proxyRatio, basisRatio: basisRatio,
-      shadowType: isDuplicate ? 'duplicate' : stvExcluded ? stvExcluded : isTest ? 'test' : (isFiltered ? 'ema' : null),
+      shadowType: isDuplicate ? 'duplicate' : stvExcluded ? stvExcluded : newsHit ? 'news' : isTest ? 'test' : (isFiltered ? 'ema' : null),
       strategy: KNOWN_STRATEGIES.has(strategy) ? strategy : 'TEMA'
     };
 
@@ -1937,13 +2007,23 @@ async function handleSignal(body, rawText, ctx = {}) {
       sl_raw: sl !== undefined ? parseFloat(sl) : null,
       tp_raw: tp !== undefined ? parseFloat(tp) : null,
       trend_raw: trendRaw,
-      outcome: stvExcluded ? 'shadow_stv_' + stvExcluded : isTest ? 'shadow_test' : isFiltered ? 'filtered_ema' : 'executed'
+      outcome: stvExcluded ? 'shadow_stv_' + stvExcluded : newsHit ? 'shadow_news' : isTest ? 'shadow_test' : isFiltered ? 'filtered_ema' : 'executed'
     });
 
     if (isFiltered) {
       shadowPositions.push(pos);
       // Gli STV esclusi (trend/tetto) finiscono nel riepilogo del gruppo di segnali
       if (stvExcluded) return reply(200, { ok: true, skipped: true, shadow: true, stvExcluded });
+      if (newsHit) {
+        const fmt = (n) => fmtAsset(n, assetUp);
+        const ora = new Date(newsHit.t).toLocaleString('it-IT', { timeZone: 'Europe/Rome', hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit' });
+        await sendTelegram('📰 <b>Segnale in ombra (notizia USA) — ' + assetUp.split(':').pop() + ' ' + finalDir + '</b>\n' +
+          'Notizia: ' + newsHit.titles.join(', ') + ' — ' + ora + '\n' +
+          'Entry ' + fmt(entryNum) + ' | SL ' + fmt(lv.sl) + ' | TP ' + fmt(lv.tp) + '\n' +
+          (SHADOW_ONLY_ASSETS.has(assetUp) ? 'Asset in prova. ' : '') +
+          'Filtro notizie in prova: nessun trade, tracciato per vedere se conviene.');
+        return reply(200, { ok: true, skipped: true, shadow: true, reason: 'notizia USA' });
+      }
       await sendTelegram(strategy === 'TREND'
         ? buildTrendEntryMessage(assetUp, finalDir, entryNum, lv, isTest)
         : strategy === 'STV'
@@ -2010,10 +2090,11 @@ async function cleanupStvOpen(force) {
     const toTrend = [], keep = [];
     let unknown = 0;
     for (const p of open) {
-      const tv = STV_TREND_FILTER ? await stvTrend(p.asset) : null;
+      let tv = STV_TREND_FILTER ? stvTrendSnapshot(p.asset) : null;
+      if (STV_TREND_FILTER && tv === null) tv = await stvTrend(p.asset);
       if (tv === null) unknown++;
       if (tv === -1) toTrend.push(p); else keep.push(p);
-      await new Promise(r => setTimeout(r, 800));
+      if (STV_TREND_FILTER && !stvTrendSnapshot(p.asset)) await new Promise(r => setTimeout(r, 800));
     }
     keep.sort((a, b) => {
       const sa = stvScore(a.asset), sb = stvScore(b.asset);
@@ -2142,7 +2223,7 @@ app.post('/webhook', async (req, res) => {
 app.get('/', (req, res) => res.send('Bot attivo ✅'));
 // Stato sintetico per controlli esterni (nessun dato sensibile): versione
 // del codice e conteggio delle posizioni aperte per tipo.
-const BOT_VERSION = '2026-12-04b STV trend con ripiego giornaliero';
+const BOT_VERSION = '2026-12-04d notizie USA + trend da TradingView';
 app.get('/health', (req, res) => {
   const count = (arr, f) => arr.filter(f).length;
   const stv = shadowPositions.concat(positions).filter(p => p.strategy === 'STV');
@@ -2159,7 +2240,8 @@ app.get('/health', (req, res) => {
     },
     stvQueue: stvQueue.length,
     stvCleanupRunning,
-    stvTrendStats
+    stvTrendStats,
+    news: { events: newsEvents.length, fetchedAt: newsFetchedAt ? new Date(newsFetchedAt).toISOString() : null, lastErr: newsLastErr, next: newsEvents.filter(e => e.t > Date.now()).slice(0, 3).map(e => new Date(e.t).toISOString() + ' ' + e.title) }
   });
 });
 
@@ -2178,6 +2260,8 @@ app.listen(PORT, async () => {
   setInterval(pingSupabase, 60 * 60 * 1000);
   pingSupabase();
   await reloadOpenPositions();
+  refreshNewsCalendar();
+  setInterval(refreshNewsCalendar, 3 * 60 * 60 * 1000);
   // Applica tetto e filtro trend alle posizioni STV aperte prima del 03/12
   cleanupStvOpen(new Date().toISOString().slice(0, 10) === STV_FULL_REORDER_DATE).then(m => m && sendTelegram(m)).catch(e => console.error('Errore riordino STV:', e.message));
 });
