@@ -753,15 +753,14 @@ function emaLast(values, n) {
   for (let i = n; i < values.length; i++) e = values[i] * k + e * (1 - k);
   return e;
 }
-async function stvTrend(asset) {
-  const sym = getYahooSymbol(asset);
-  if (!sym) return null;
-  const cached = stvTrendCache[sym];
-  if (cached && Date.now() - cached.at < 30 * 60 * 1000) return cached.v;
-  const hosts = ['query1', 'query2', 'query1'];
+// Statistiche per /health: quante volte il trend è stato calcolato o no
+const stvTrendStats = { ok: 0, okDaily: 0, fail: 0, lastErr: null, lastAt: null };
+async function yahooChart(sym, params) {
+  const hosts = ['query1', 'query2', 'query1', 'query2'];
+  let lastErr = null;
   for (let i = 0; i < hosts.length; i++) {
     try {
-      const res = await fetch('https://' + hosts[i] + '.finance.yahoo.com/v8/finance/chart/' + sym + '?interval=60m&range=1y', {
+      const res = await fetch('https://' + hosts[i] + '.finance.yahoo.com/v8/finance/chart/' + sym + '?' + params, {
         headers: {
           'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36',
           'Accept': 'application/json'
@@ -769,23 +768,61 @@ async function stvTrend(asset) {
       });
       const text = await res.text();
       if (!text.includes('Too Many Requests')) {
-        const r = JSON.parse(text).chart.result[0];
-        const closes = hourlyTo4hCloses(r.timestamp || [], (r.indicators.quote[0] || {}).close || [], r.meta.gmtoffset);
-        const e50 = emaLast(closes, 50), e200 = emaLast(closes, 200);
-        if (e50 !== null && e200 !== null) {
-          const v = e50 > e200 ? 1 : -1;
-          stvTrendCache[sym] = { v, at: Date.now() };
-          console.log('Trend STV', sym, '| barre 4h:', closes.length, '| EMA50', e50.toFixed(2), 'EMA200', e200.toFixed(2), '→', v);
-          return v;
+        try {
+          const j = JSON.parse(text);
+          const r = j && j.chart && j.chart.result && j.chart.result[0];
+          if (r && r.timestamp) return { r };
+          lastErr = 'HTTP ' + res.status + ' ' + JSON.stringify(j && j.chart && j.chart.error).slice(0, 120);
+        } catch (e) {
+          lastErr = 'HTTP ' + res.status + ' non JSON: ' + text.slice(0, 80);
         }
-        console.warn('Trend STV: barre insufficienti per', sym, closes.length);
-        return null;
+      } else {
+        lastErr = 'HTTP ' + res.status + ' Too Many Requests';
       }
     } catch (e) {
-      console.warn('Trend STV tentativo', i + 1, 'fallito per', sym, e.message);
+      lastErr = e.message;
     }
-    await new Promise(r => setTimeout(r, 1500 * (i + 1)));
+    await new Promise(r => setTimeout(r, 2000 * (i + 1)));
   }
+  return { err: lastErr };
+}
+async function stvTrend(asset) {
+  const sym = getYahooSymbol(asset);
+  if (!sym) return null;
+  const cached = stvTrendCache[sym];
+  if (cached && Date.now() - cached.at < 30 * 60 * 1000) return cached.v;
+  // 1) barre 1h raggruppate a 4h (come il backtest)
+  const h = await yahooChart(sym, 'interval=60m&range=1y');
+  if (h.r) {
+    const closes = hourlyTo4hCloses(h.r.timestamp || [], ((h.r.indicators.quote || [])[0] || {}).close || [], h.r.meta.gmtoffset);
+    const e50 = emaLast(closes, 50), e200 = emaLast(closes, 200);
+    if (e50 !== null && e200 !== null) {
+      const v = e50 > e200 ? 1 : -1;
+      stvTrendCache[sym] = { v, at: Date.now() };
+      stvTrendStats.ok++;
+      console.log('Trend STV', sym, '| 4h:', closes.length, '| EMA50', e50.toFixed(2), 'EMA200', e200.toFixed(2), '→', v);
+      return v;
+    }
+  }
+  // 2) ripiego: barre giornaliere, medie equivalenti (USA 2 barre 4h al
+  //    giorno → EMA25/EMA100; Milano 3 barre → EMA17/EMA67)
+  const d = await yahooChart(sym, 'interval=1d&range=2y');
+  if (d.r) {
+    const closes = (((d.r.indicators.quote || [])[0] || {}).close || []).filter(c => c !== null && isFinite(c));
+    const mil = /\.MI$/.test(sym);
+    const e50 = emaLast(closes, mil ? 17 : 25), e200 = emaLast(closes, mil ? 67 : 100);
+    if (e50 !== null && e200 !== null) {
+      const v = e50 > e200 ? 1 : -1;
+      stvTrendCache[sym] = { v, at: Date.now() };
+      stvTrendStats.okDaily++;
+      console.log('Trend STV (giornaliero)', sym, '→', v);
+      return v;
+    }
+  }
+  stvTrendStats.fail++;
+  stvTrendStats.lastErr = sym + ': ' + (h.err || '') + ' | ' + (d.err || '');
+  stvTrendStats.lastAt = new Date().toISOString();
+  console.warn('Trend STV non disponibile per', sym, stvTrendStats.lastErr);
   return null;
 }
 
@@ -1956,39 +1993,52 @@ async function dbSetShadowType(dbId, shadowType) {
   }
 }
 let stvCleanupRunning = false;
+// Riordino completo una tantum: oltre a quella data parte solo se le
+// posizioni STV in prova superano il tetto (o a mano con /riordina_stv).
+const STV_FULL_REORDER_DATE = '2026-12-04';
 async function cleanupStvOpen(force) {
   if (stvCleanupRunning) return 'Riordino già in corso.';
-  const open = shadowPositions.filter(p => p.strategy === 'STV' && p.shadowType === 'test');
   const realStv = positions.filter(p => p.strategy === 'STV').length;
   const slots = Math.max(0, STV_MAX_OPEN - realStv);
-  if (!force && open.length <= slots) return null;
+  const testOpen = shadowPositions.filter(p => p.strategy === 'STV' && p.shadowType === 'test');
+  if (!force && testOpen.length <= slots) return null;
+  // Candidate: in prova e "oltre il tetto" (un posto può liberarsi se una in
+  // prova risulta contro trend). Le 'trend' restano dove sono.
+  const open = shadowPositions.filter(p => p.strategy === 'STV' && (p.shadowType === 'test' || p.shadowType === 'cap'));
   stvCleanupRunning = true;
   try {
     const toTrend = [], keep = [];
+    let unknown = 0;
     for (const p of open) {
       const tv = STV_TREND_FILTER ? await stvTrend(p.asset) : null;
+      if (tv === null) unknown++;
       if (tv === -1) toTrend.push(p); else keep.push(p);
-      await new Promise(r => setTimeout(r, 300));
+      await new Promise(r => setTimeout(r, 800));
     }
     keep.sort((a, b) => {
       const sa = stvScore(a.asset), sb = stvScore(b.asset);
       return (sb.stars - sa.stars) || (sb.minPf - sa.minPf);
     });
     const kept = keep.slice(0, slots), toCap = keep.slice(slots);
-    for (const [list, typ] of [[toTrend, 'trend'], [toCap, 'cap']]) {
+    const before = {};
+    for (const p of open) before[p.dbId] = p.shadowType;
+    for (const [list, typ] of [[toTrend, 'trend'], [toCap, 'cap'], [kept, 'test']]) {
       for (const p of list) {
+        if (p.shadowType === typ) continue;
         p.shadowType = typ;
         await dbSetShadowType(p.dbId, typ);
       }
     }
     const tk = (p) => p.asset.split(':').pop() + ' ' + stvStarsText(p.asset);
+    const changed = open.filter(p => before[p.dbId] !== p.shadowType).length;
     const msg = '🧹 <b>SUPERTREND V — riordino posizioni aperte</b>\n' +
-      'Posizioni in prova prima: ' + open.length + ' | restano: ' + kept.length + '/' + STV_MAX_OPEN + '\n' +
-      '✅ Tenute: ' + (kept.map(tk).join(', ') || '—') + '\n' +
-      (toTrend.length ? '🚫 Spostate, contro trend (EMA50 &lt; EMA200): ' + toTrend.map(p => p.asset.split(':').pop()).join(', ') + '\n' : '') +
-      (toCap.length ? '⏸ Spostate, oltre il tetto: ' + toCap.map(tk).join(', ') + '\n' : '') +
-      'Le spostate restano tracciate in ombra (blocchi a parte in /prova).';
-    console.log('Riordino STV: tenute', kept.length, '| trend', toTrend.length, '| tetto', toCap.length);
+      'Controllate: ' + open.length + ' (in prova + oltre il tetto) | cambiate: ' + changed + '\n' +
+      '✅ In prova (' + kept.length + '/' + STV_MAX_OPEN + '): ' + (kept.map(tk).join(', ') || '—') + '\n' +
+      (toTrend.length ? '🚫 Contro trend (EMA50 &lt; EMA200): ' + toTrend.map(p => p.asset.split(':').pop()).join(', ') + '\n' : '') +
+      (toCap.length ? '⏸ Oltre il tetto: ' + toCap.length + '\n' : '') +
+      (unknown ? '⚠️ Trend non disponibile (Yahoo) per ' + unknown + ' titoli: trattati come a favore.\n' : '') +
+      'Le escluse restano tracciate in ombra (blocchi a parte in /prova).';
+    console.log('Riordino STV: in prova', kept.length, '| trend', toTrend.length, '| tetto', toCap.length, '| trend n.d.', unknown);
     return msg;
   } finally {
     stvCleanupRunning = false;
@@ -2092,7 +2142,7 @@ app.post('/webhook', async (req, res) => {
 app.get('/', (req, res) => res.send('Bot attivo ✅'));
 // Stato sintetico per controlli esterni (nessun dato sensibile): versione
 // del codice e conteggio delle posizioni aperte per tipo.
-const BOT_VERSION = '2026-12-04 STV trend+tetto+riordino';
+const BOT_VERSION = '2026-12-04b STV trend con ripiego giornaliero';
 app.get('/health', (req, res) => {
   const count = (arr, f) => arr.filter(f).length;
   const stv = shadowPositions.concat(positions).filter(p => p.strategy === 'STV');
@@ -2108,7 +2158,8 @@ app.get('/health', (req, res) => {
       cap: count(stv, p => p.shadowType === 'cap')
     },
     stvQueue: stvQueue.length,
-    stvCleanupRunning
+    stvCleanupRunning,
+    stvTrendStats
   });
 });
 
@@ -2128,5 +2179,5 @@ app.listen(PORT, async () => {
   pingSupabase();
   await reloadOpenPositions();
   // Applica tetto e filtro trend alle posizioni STV aperte prima del 03/12
-  cleanupStvOpen(false).then(m => m && sendTelegram(m)).catch(e => console.error('Errore riordino STV:', e.message));
+  cleanupStvOpen(new Date().toISOString().slice(0, 10) === STV_FULL_REORDER_DATE).then(m => m && sendTelegram(m)).catch(e => console.error('Errore riordino STV:', e.message));
 });
