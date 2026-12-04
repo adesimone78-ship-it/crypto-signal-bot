@@ -234,9 +234,39 @@ const NEWS_AFTER_H = 1;
 let newsEvents = [];
 let newsFetchedAt = 0;
 let newsLastErr = null;
+// Notizie USA che muovono davvero metalli, indici e crypto (calendario TradingView)
+const NEWS_KEY_TITLES = /Non Farm Payrolls|Unemployment Rate|Inflation Rate|^Interest Rate|Fed Interest Rate|PPI|Retail Sales|GDP Growth|PCE Price|ISM Manufacturing PMI|Fed Chair/i;
+async function fetchTradingViewCalendar() {
+  const from = new Date(Date.now() - 86400000).toISOString();
+  const to = new Date(Date.now() + 10 * 86400000).toISOString();
+  const res = await fetch('https://economic-calendar.tradingview.com/events?from=' + from + '&to=' + to + '&countries=US&minImportance=1', {
+    headers: {
+      'Origin': 'https://www.tradingview.com',
+      'Referer': 'https://www.tradingview.com/',
+      'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36',
+      'Accept': 'application/json'
+    }
+  });
+  const text = await res.text();
+  if (!res.ok) throw new Error('TradingView HTTP ' + res.status + ' ' + text.slice(0, 60));
+  const j = JSON.parse(text);
+  return (j.result || []).filter(e => e && e.date && NEWS_KEY_TITLES.test(e.title || ''))
+    .map(e => ({ t: Date.parse(e.date), title: e.title })).filter(e => isFinite(e.t));
+}
 async function refreshNewsCalendar() {
+  // 1) TradingView (stessa fonte del sito), 2) ForexFactory come ripiego
+  try {
+    const ev = await fetchTradingViewCalendar();
+    newsEvents = ev;
+    newsFetchedAt = Date.now();
+    newsLastErr = null;
+    console.log('Calendario notizie USA (TradingView):', ev.length, 'eventi');
+    return;
+  } catch (e) {
+    newsLastErr = e.message;
+  }
   const all = [];
-  const errs = [];
+  const errs = [newsLastErr];
   // nextweek esiste solo da metà settimana in poi: un 404 lì è normale
   for (const f of ['ff_calendar_thisweek.json', 'ff_calendar_nextweek.json']) {
     try {
@@ -2232,7 +2262,7 @@ app.post('/webhook', async (req, res) => {
 app.get('/', (req, res) => res.send('Bot attivo ✅'));
 // Stato sintetico per controlli esterni (nessun dato sensibile): versione
 // del codice e conteggio delle posizioni aperte per tipo.
-const BOT_VERSION = '2026-12-04e calendario notizie piu robusto';
+const BOT_VERSION = '2026-12-04f calendario notizie da TradingView';
 app.get('/health', (req, res) => {
   const count = (arr, f) => arr.filter(f).length;
   const stv = shadowPositions.concat(positions).filter(p => p.strategy === 'STV');
