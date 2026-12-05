@@ -127,8 +127,9 @@ const minSlMap = {
   XAU: 0.006, 'CMCMARKETS:GOLD': 0.006, 'CMCMARKETS:GOLDQ2026': 0.006,
   XAGUSD: 0.012, 'CMCMARKETS:SILVER': 0.012, 'CMCMARKETS:SILVERU2026': 0.012,
   SILVERN2026: 0.012, 'CMCMARKETS:SILVERN2026': 0.012,
-  USOIL: 0.015, 'EASYMARKETS:OILUSD': 0.015,
-  NAS100: 0.008, US100: 0.008, 'FOREXCOM:NAS100': 0.008,
+  // 05/12/2026 da backtest regole bot sui segnali reali: OIL 1,5%→1,0%, NAS100 0,8%→1,2%
+  USOIL: 0.010, 'EASYMARKETS:OILUSD': 0.010,
+  NAS100: 0.012, US100: 0.012, 'FOREXCOM:NAS100': 0.012,
   'PEPPERSTONE:US500': 0.008, US500: 0.008,
   'NASDAQ:TSLA': 0.020, TSLA: 0.020,
   'NASDAQ:NVDA': 0.020, NVDA: 0.020,
@@ -443,7 +444,9 @@ function buildRsi2EntryMessage(asset, direction, entry, lv, isTest) {
 // NAS100 dal 20/11/2026 (perdeva sui dati reali), XRP e PLATINUM nuovi.
 const SHADOW_ONLY_ASSETS = new Set([
   'FOREXCOM:NAS100', 'CMCMARKETS:XRPUSD', 'CMCMARKETS:PLATINUM',
-  'FOREXCOM:GER40'  // dal 30/11/2026, alert 1h, SL 0,5% (simulazione regole bot)
+  'FOREXCOM:GER40',  // dal 30/11/2026, alert 1h, SL 0,5% (simulazione regole bot)
+  // dal 05/12/2026: nel backtest nessun vantaggio con nessuno stop (BTC −12R, ETH 0R)
+  'CMCMARKETS:BTCUSD', 'CMCMARKETS:ETHUSD', 'BTC', 'ETH'
 ]);
 
 // Proxy ETF per asset non coperti dalle API gratuite (futures/indici)
@@ -2362,7 +2365,7 @@ app.post('/webhook', async (req, res) => {
 app.get('/', (req, res) => res.send('Bot attivo ✅'));
 // Stato sintetico per controlli esterni (nessun dato sensibile): versione
 // del codice e conteggio delle posizioni aperte per tipo.
-const BOT_VERSION = '2026-12-04g prezzi SL/TP da TradingView';
+const BOT_VERSION = '2026-12-05 stop NAS100/OIL, BTC/ETH in prova';
 app.get('/health', (req, res) => {
   const count = (arr, f) => arr.filter(f).length;
   const stv = shadowPositions.concat(positions).filter(p => p.strategy === 'STV');
