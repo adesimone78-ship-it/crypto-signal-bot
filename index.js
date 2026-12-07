@@ -320,10 +320,30 @@ function stvTrendSnapshot(asset) {
 const SIGNAL_EXIT_STRATEGIES = {
   RSI2: { sl: RSI2_EMERGENCY_SL, shadowOnly: RSI2_SHADOW_ONLY, exitReason: 'chiusura sopra la media a 5 giorni.' },
   STV:  { sl: STV_EMERGENCY_SL,  shadowOnly: STV_SHADOW_ONLY,  exitReason: 'segnale Sell di Supertrend V.' },
-  TREND: { sl: 0.10, shadowOnly: true, exitReason: 'chiusura giornaliera più del 3% sotto la media a 200 giorni.' }
+  TREND: { sl: 0.10, shadowOnly: true, exitReason: 'chiusura giornaliera più del 3% sotto la media a 200 giorni.' },
+  // Dal 07/12/2026, in prova (vedi ricerca-nuove-strategie-forum-07-12):
+  // 3 GIÙ su US500/NAS100 giornaliero — 3 chiusure in calo sopra la SMA200,
+  // esce sopra la SMA5. Backtest dal 2000: PF 2,4 (S&P) e 2,7 (Nasdaq).
+  D3: { sl: 0.08, shadowOnly: true, exitReason: 'chiusura sopra la media a 5 giorni.',
+        exitRule: 'quando la chiusura supera la media a 5 giorni.' },
+  // TREND CRYPTO su BTC/ETH/XRP giornaliero — long sopra la SMA50, esce sotto.
+  // Ultimi 5 anni PF ~2 su tutte e tre; drawdown forti, quindi stop largo.
+  CTREND: { sl: 0.15, shadowOnly: true, exitReason: 'chiusura giornaliera sotto la media a 50 giorni.',
+        exitRule: 'chiusura giornaliera sotto la media a 50 giorni.' }
 };
-const KNOWN_STRATEGIES = new Set(['TEMA', 'RSI2', 'STV', 'TREND']);
-const STRATEGY_LABELS = { STV: 'SUPERTREND V', RSI2: 'RSI2', TREND: 'TREND EMA200' };
+const KNOWN_STRATEGIES = new Set(['TEMA', 'RSI2', 'STV', 'TREND', 'D3', 'CTREND']);
+const STRATEGY_LABELS = { STV: 'SUPERTREND V', RSI2: 'RSI2', TREND: 'TREND EMA200', D3: '3 GIÙ', CTREND: 'TREND CRYPTO SMA50' };
+
+// Messaggio di entrata generico per le strategie con uscita su segnale
+// che non hanno un messaggio dedicato (D3, CTREND)
+function buildSignalExitEntryMessage(strategy, asset, direction, entry, lv, isTest) {
+  const fmt = (n) => fmtAsset(n, asset);
+  const sxs = SIGNAL_EXIT_STRATEGIES[strategy];
+  return (isTest ? '🧪 ' : '') + '🔔 <b>' + (STRATEGY_LABELS[strategy] || strategy) + ' — ENTRATA ' + direction + ' ' + asset.split(':').pop() + '</b>\n' +
+    'Entry ' + fmt(entry) + ' | stop emergenza ' + fmt(lv.sl) + ' (−' + Math.round(sxs.sl * 100) + '%)\n' +
+    'Uscita: su segnale, ' + (sxs.exitRule || sxs.exitReason) + '\n' +
+    (isTest ? 'Strategia in prova: tracciata in ombra, nessun trade reale.' : 'Size: €' + lv.order.toFixed(2) + ' (margine €' + lv.margin.toFixed(2) + ')');
+}
 
 // Strategia TREND (dal 26/11/2026, solo AMZN, grafico giornaliero): compra
 // quando la chiusura è sopra la EMA200, esce quando chiude più del 3% sotto.
@@ -2172,6 +2192,8 @@ async function handleSignal(body, rawText, ctx = {}) {
         ? buildStvEntryMessage(assetUp, finalDir, entryNum, lv, isTest, ctx.note)
         : strategy === 'RSI2'
         ? buildRsi2EntryMessage(assetUp, finalDir, entryNum, lv, isTest)
+        : (strategy === 'D3' || strategy === 'CTREND')
+        ? buildSignalExitEntryMessage(strategy, assetUp, finalDir, entryNum, lv, isTest)
         : buildShadowMessage(assetUp, finalDir, entryNum, lv, trendValue, conflictInfo, isTest));
       return reply(200, { ok: true, skipped: true, shadow: true,
         reason: isDuplicate ? 'posizione già aperta' : isTest ? 'asset in prova' : 'contro-trend EMA' });
@@ -2185,6 +2207,8 @@ async function handleSignal(body, rawText, ctx = {}) {
       ? buildStvEntryMessage(assetUp, finalDir, entryNum, lv, false, ctx.note)
       : strategy === 'RSI2'
       ? buildRsi2EntryMessage(assetUp, finalDir, entryNum, lv, false)
+      : (strategy === 'D3' || strategy === 'CTREND')
+      ? buildSignalExitEntryMessage(strategy, assetUp, finalDir, entryNum, lv, false)
       : buildEntryMessage(assetUp, finalDir, entryNum, lv, stats, trendValue));
     return reply(200, { ok: true });
 
@@ -2365,7 +2389,7 @@ app.post('/webhook', async (req, res) => {
 app.get('/', (req, res) => res.send('Bot attivo ✅'));
 // Stato sintetico per controlli esterni (nessun dato sensibile): versione
 // del codice e conteggio delle posizioni aperte per tipo.
-const BOT_VERSION = '2026-12-05 stop NAS100/OIL, BTC/ETH in prova';
+const BOT_VERSION = '2026-12-07 strategie in prova 3 GIU e TREND CRYPTO';
 app.get('/health', (req, res) => {
   const count = (arr, f) => arr.filter(f).length;
   const stv = shadowPositions.concat(positions).filter(p => p.strategy === 'STV');
