@@ -331,8 +331,14 @@ const SIGNAL_EXIT_STRATEGIES = {
   CTREND: { sl: 0.15, shadowOnly: true, exitReason: 'chiusura giornaliera sotto la media a 50 giorni.',
         exitRule: 'chiusura giornaliera sotto la media a 50 giorni.' }
 };
-const KNOWN_STRATEGIES = new Set(['TEMA', 'RSI2', 'STV', 'TREND', 'D3', 'CTREND']);
-const STRATEGY_LABELS = { STV: 'SUPERTREND V', RSI2: 'RSI2', TREND: 'TREND EMA200', D3: '3 GIÙ', CTREND: 'TREND CRYPTO SMA50' };
+const KNOWN_STRATEGIES = new Set(['TEMA', 'RSI2', 'STV', 'TREND', 'D3', 'CTREND', 'TEMA1H']);
+const STRATEGY_LABELS = { STV: 'SUPERTREND V', RSI2: 'RSI2', TREND: 'TREND EMA200', D3: '3 GIÙ', CTREND: 'TREND CRYPTO SMA50', TEMA1H: 'TEMA 1h (confronto)' };
+
+// Dal 10/12/2026: stessa strategia TEMA su timeframe 1h (GOLD), solo in prova,
+// per confrontarla con l'alert 2h reale (vedi gold-1h-vs-2h-10-12).
+// Stesse regole della TEMA (SL/TP 3:1, filtro EMA, timeout) e una posizione
+// alla volta come i trade reali (i segnali scartati vengono ignorati, vedi handleSignal).
+const SHADOW_ONLY_STRATEGIES = new Set(['TEMA1H']);
 
 // Messaggio di entrata generico per le strategie con uscita su segnale
 // che non hanno un messaggio dedicato (D3, CTREND)
@@ -2010,7 +2016,10 @@ async function handleSignal(body, rawText, ctx = {}) {
 
     // Doppione solo se c'è già una posizione REALE sull'asset (della stessa
     // strategia): le ombra servono solo per le statistiche.
-    const conflictingPos = positions.find(p => p.asset === assetUp && (p.strategy || 'TEMA') === strategy);
+    const conflictingPos = positions.find(p => p.asset === assetUp && (p.strategy || 'TEMA') === strategy) ||
+      (SHADOW_ONLY_STRATEGIES.has(strategy)
+        ? shadowPositions.find(p => p.asset === assetUp && p.strategy === strategy && p.shadowType === 'test')
+        : undefined);
     if (conflictingPos) {
       console.log('Doppione → tracciato in ombra (posizione già aperta su:', assetUp + ')');
       logSignal({
@@ -2104,8 +2113,18 @@ async function handleSignal(body, rawText, ctx = {}) {
       }
     }
 
+    // TEMA 1h di confronto: tiene solo i segnali che sarebbero trade reali.
+    // Contro trend, doppioni e vicini a notizie vengono ignorati (niente ombra),
+    // così non sporcano le statistiche del filtro EMA e dei doppioni del 2h.
+    if (SHADOW_ONLY_STRATEGIES.has(strategy) && isFiltered) {
+      const why = isDuplicate ? 'prova già aperta' : newsHit ? 'notizia USA' : 'contro-trend EMA';
+      console.log(strategy + ' ignorato (' + why + '):', assetUp, finalDir);
+      logSignal({ asset: assetUp, raw_direction: finalDir, entry: entryNum, outcome: 'ignored_' + strategy.toLowerCase() });
+      return reply(200, { ok: true, skipped: true, ignored: true, reason: why });
+    }
+
     // Asset in prova: il segnale sarebbe un trade reale → ombra 'test'
-    const isTest = !isFiltered && (SHADOW_ONLY_ASSETS.has(assetUp) || !!(sxs && sxs.shadowOnly));
+    const isTest = !isFiltered && (SHADOW_ONLY_ASSETS.has(assetUp) || !!(sxs && sxs.shadowOnly) || SHADOW_ONLY_STRATEGIES.has(strategy));
     if (isTest) {
       isFiltered = true;
       console.log('Asset in prova (solo ombra):', assetUp, finalDir);
@@ -2194,7 +2213,8 @@ async function handleSignal(body, rawText, ctx = {}) {
         ? buildRsi2EntryMessage(assetUp, finalDir, entryNum, lv, isTest)
         : (strategy === 'D3' || strategy === 'CTREND')
         ? buildSignalExitEntryMessage(strategy, assetUp, finalDir, entryNum, lv, isTest)
-        : buildShadowMessage(assetUp, finalDir, entryNum, lv, trendValue, conflictInfo, isTest));
+        : (strategy === 'TEMA1H' ? '⏱ <b>TEMA 1h (confronto con il 2h)</b>\n' : '') +
+          buildShadowMessage(assetUp, finalDir, entryNum, lv, trendValue, conflictInfo, isTest));
       return reply(200, { ok: true, skipped: true, shadow: true,
         reason: isDuplicate ? 'posizione già aperta' : isTest ? 'asset in prova' : 'contro-trend EMA' });
     }
@@ -2389,7 +2409,7 @@ app.post('/webhook', async (req, res) => {
 app.get('/', (req, res) => res.send('Bot attivo ✅'));
 // Stato sintetico per controlli esterni (nessun dato sensibile): versione
 // del codice e conteggio delle posizioni aperte per tipo.
-const BOT_VERSION = '2026-12-07 strategie in prova 3 GIU e TREND CRYPTO';
+const BOT_VERSION = '2026-12-10 GOLD 1h in prova (TEMA1H)';
 app.get('/health', (req, res) => {
   const count = (arr, f) => arr.filter(f).length;
   const stv = shadowPositions.concat(positions).filter(p => p.strategy === 'STV');
